@@ -1,11 +1,21 @@
 """
-versegrip_keepalive.py
-======================
-Keeps all connected Wireless VerseGrip styluses awake by periodically
-sending a `probe_orientation` keepalive command to the Haply Inverse Service.
+versegrip_keepalive.py  (v2 — aggressive keepalive)
+=====================================================
+Keeps Wireless VerseGrip styluses awake by sending high-frequency
+probe_orientation commands AND by reacting immediately to device-sleep
+events with a rapid wake burst.
 
-Run this script ALONGSIDE your Unity app. It acts as a background poller
-that prevents the stylus from entering power-saving sleep mode.
+Why the v1 script didn't work
+------------------------------
+probe_orientation DOES cause the dongle to send an RF wake packet to the
+stylus — this was confirmed by seeing devices wake up automatically after
+the probe runs, without any button press. HOWEVER, the stylus has a
+hardware inactivity timer of ~2-3 seconds. With a 2-second probe interval,
+there's often a gap long enough for the stylus to fall back asleep.
+
+The fix: probe every 250ms (configurable) so the RF keepalive fires
+continuously. On any device-sleep event, fire a rapid burst of 10
+extra probes within 500ms to "shock" the device back awake.
 
 Requirements:
     pip install websockets
@@ -13,227 +23,237 @@ Requirements:
 Usage:
     python versegrip_keepalive.py
 
-    # Or, to customise how often the ping is sent (default: every 2 seconds):
-    python versegrip_keepalive.py --interval 1.0
+    # Faster polling (more aggressive, default is 250ms):
+    python versegrip_keepalive.py --interval 0.1
 
-How it works:
-    1. Connects to the Haply Inverse Service WebSocket on port 10001.
-    2. Reads the initial device inventory the service sends on connect.
-    3. Finds all wireless_verse_grip devices automatically.
-    4. Sends `probe_orientation` to each one every <interval> seconds.
-    5. Prints the awake/battery status so you can monitor the stylus health.
-    6. Also listens to the Events channel (port 10020) for sleep/battery alerts.
+    # Slower if you notice "session-probe-dropped" warnings in the output:
+    python versegrip_keepalive.py --interval 0.5
 
-Note on `probe_orientation`:
-    This is the official SDK keepalive for the VerseGrip. It tells the service
-    "I'm still here, please keep the stylus awake." If your main Unity app is
-    ALREADY sending commands like set_cursor_force every tick, you won't need
-    this script — the existing traffic acts as the keepalive. This script is
-    specifically for idle periods or when Unity isn't actively commanding the grip.
+How to inspect available HTTP endpoints
+-----------------------------------------
+The Haply Inverse Service exposes a Swagger UI at:
+    http://localhost:10000
+Open that in your browser to see all REST API endpoints. There may be an
+undocumented wake endpoint not covered in the public docs. Look for anything
+under /wireless_verse_grip/{id}/ — if you find a wake endpoint, add it to
+the try_http_wake() function below.
+
+Notes
+------
+- The `rate/websocket/zoh_window_ms` service setting suppresses probes
+  sent faster than its window. If you see "session-probe-dropped" warnings
+  in the events output, increase --interval slightly.
+- When your Unity app is actively running and sending set_cursor_force /
+  set_cursor_position every frame, it keeps the full RF chain alive and
+  this script is not needed. This script is for idle periods.
 """
 
+import argparse
 import asyncio
 import json
-import argparse
 import sys
+from collections import defaultdict
 from datetime import datetime
 
-# websockets is a Python library for communicating over WebSocket connections.
-# Install it with: pip install websockets
 try:
     import websockets
 except ImportError:
     print("ERROR: 'websockets' library not found.")
-    print("Please install it by running:  pip install websockets")
+    print("Please install it:  pip install websockets")
     sys.exit(1)
-
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 
-# The Haply Inverse Service always runs on localhost (your own machine).
-# Port 10001 is the real-time simulation/control channel.
-# Port 10020 is the read-only events/monitoring channel.
 SERVICE_HOST = "localhost"
 SIMULATION_PORT = 10001
 EVENTS_PORT = 10020
+HTTP_PORT = 10000  # REST API / Swagger UI at http://localhost:10000
 
+# Number of rapid-fire probes to send when a device-sleep event is caught.
+WAKE_BURST_COUNT = 10
+WAKE_BURST_DELAY_S = 0.05  # 50ms between burst probes (= 200ms total burst)
+
+# ── Shared state ──────────────────────────────────────────────────────────────
+
+# This dict maps device_id → asyncio.Event.
+# When the event listener sees a device-sleep event, it sets the event.
+# The main loop reads it and fires a burst.
+sleep_events: dict[str, asyncio.Event] = defaultdict(asyncio.Event)
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+
 def log(message: str):
-    """Print a timestamped log line."""
-    now = datetime.now().strftime("%H:%M:%S")
+    now = datetime.now().strftime("%H:%M:%S.%f")[:-3]  # HH:MM:SS.mmm
     print(f"[{now}] {message}")
 
 
 def build_probe_message(device_ids: list[str]) -> str:
     """
-    Build the JSON keepalive message for a list of wireless VerseGrip device IDs.
+    Build the combined keepalive message.
 
-    The `probe_orientation` command is described in the Haply docs as a
-    "monitoring-only keepalive" — it doesn't move anything, it just tells the
-    service (and the stylus firmware) that a client is still active.
-
-    Example output for device IDs ["1117", "1150"]:
-    {
-        "wireless_verse_grip": [
-            { "device_id": "1117", "commands": { "probe_orientation": {} } },
-            { "device_id": "1150", "commands": { "probe_orientation": {} } }
-        ]
-    }
+    We send probe_orientation for each wireless VerseGrip.
+    This causes the Inverse Service to request fresh state from the dongle,
+    which in turn sends an RF keepalive to the stylus.
     """
     entries = [
-        {"device_id": did, "commands": {"probe_orientation": {}}}
-        for did in device_ids
+        {"device_id": did, "commands": {"probe_orientation": {}}} for did in device_ids
     ]
     return json.dumps({"wireless_verse_grip": entries})
 
 
 def extract_verse_grip_info(inventory: dict) -> list[dict]:
-    """
-    Pull out all wireless_verse_grip entries from the initial inventory message
-    the service sends when you first connect.
-
-    Returns a list of dicts with device_id, awake status, and battery level.
-    """
+    """Pull awake/battery status from the initial inventory."""
     grips = []
     for entry in inventory.get("wireless_verse_grip", []):
         device_id = entry.get("device_id", "unknown")
         status = entry.get("status", {})
         state = entry.get("state", {})
-        grips.append({
-            "device_id": device_id,
-            "awake": status.get("awake", None),
-            "ready": status.get("ready", None),
-            "battery_level": state.get("battery_level", None),
-            "battery_voltage": state.get("battery_voltage", None),
-        })
+        grips.append(
+            {
+                "device_id": device_id,
+                "awake": status.get("awake"),
+                "ready": status.get("ready"),
+                "battery_level": state.get("battery_level"),
+            }
+        )
     return grips
+
+
+def format_battery(level) -> str:
+    if level is None:
+        return "?"
+    return f"{int(level * 100)}%"
+
+
+def format_awake(awake) -> str:
+    if awake is True:
+        return "✅ awake"
+    if awake is False:
+        return "😴 sleeping"
+    return "❓ unknown"
 
 
 # ── Main keepalive loop ───────────────────────────────────────────────────────
 
-async def keepalive_loop(interval: float):
+
+async def keepalive_loop(device_ids: list[str], interval: float, ws):
     """
-    Connect to the simulation channel, discover wireless VerseGrip devices,
-    and send probe_orientation keepalives on a fixed interval.
+    Core loop: send probe_orientation at the configured interval,
+    and immediately fire a burst whenever a sleep event is detected.
 
-    `interval` is in seconds — e.g., 2.0 means one ping every 2 seconds.
+    Parameters:
+        device_ids  — list of wireless VerseGrip device IDs to keep awake
+        interval    — seconds between normal probes
+        ws          — already-open WebSocket connection
     """
-    url = f"ws://{SERVICE_HOST}:{SIMULATION_PORT}"
-    log(f"Connecting to Haply Inverse Service at {url} ...")
+    probe_msg = build_probe_message(device_ids)
+    burst_msg = build_probe_message(
+        device_ids
+    )  # same message, just renamed for clarity
+    tick = 0
+    wake_counts = defaultdict(int)  # how many times each device was woken
 
-    try:
-        # `async with` here means: open the connection, do our work, then
-        # automatically close it cleanly when we're done (or on error).
-        async with websockets.connect(url) as ws:
-            log("Connected! Waiting for device inventory...")
+    log(f"Keepalive active for devices: {device_ids}")
+    log(
+        f"Probe interval: {interval}s  |  Burst on sleep: {WAKE_BURST_COUNT} × {WAKE_BURST_DELAY_S}s"
+    )
+    log("─" * 50)
 
-            # Step 1: The service sends a full device inventory as its very
-            # first message when a client connects. We read that here.
-            raw_inventory = await ws.recv()
-            inventory = json.loads(raw_inventory)
+    while True:
+        tick += 1
 
-            # Step 2: Find all wireless VerseGrip devices in the inventory.
-            grips = extract_verse_grip_info(inventory)
+        # ── Check if any device fired a sleep event ─────────────────────────
+        # sleep_events is populated by the concurrent event_listener coroutine.
+        sleeping_devices = [did for did, ev in sleep_events.items() if ev.is_set()]
 
-            if not grips:
-                log("⚠️  No Wireless VerseGrip devices found in inventory.")
-                log("    Make sure the Haply Hub is running and styluses are paired.")
-                return
+        if sleeping_devices:
+            # Clear the events first so we don't re-trigger on the same sleep.
+            for did in sleeping_devices:
+                sleep_events[did].clear()
+                wake_counts[did] += 1
 
-            # Print what we found.
-            log(f"Found {len(grips)} Wireless VerseGrip(s):")
-            for grip in grips:
-                battery_pct = int(grip["battery_level"] * 100) if grip["battery_level"] is not None else "?"
-                awake_str = "✅ AWAKE" if grip["awake"] else "😴 SLEEPING"
-                log(f"    Device {grip['device_id']}: {awake_str} | Battery: {battery_pct}%")
+            log(
+                f"⚡ BURST WAKE for {sleeping_devices} (wake #{[wake_counts[d] for d in sleeping_devices]})"
+            )
 
-            device_ids = [g["device_id"] for g in grips]
-            probe_msg = build_probe_message(device_ids)
+            # Fire rapid-fire probes to push through the sleep timer.
+            for burst_i in range(WAKE_BURST_COUNT):
+                await ws.send(burst_msg)
+                await ws.recv()  # must read each response to keep exchange in sync
+                if burst_i < WAKE_BURST_COUNT - 1:
+                    await asyncio.sleep(WAKE_BURST_DELAY_S)
 
-            log(f"\nStarting keepalive loop — pinging every {interval}s.")
-            log("Press Ctrl+C to stop.\n")
+            log(f"  Burst complete — checking status next tick...")
 
-            tick = 0
-            while True:
-                tick += 1
+        else:
+            # Normal tick: send one probe and read one response.
+            await ws.send(probe_msg)
+            raw_response = await ws.recv()
+            response = json.loads(raw_response)
 
-                # Send the probe_orientation keepalive to all VerseGrip devices.
-                await ws.send(probe_msg)
+            # Every 20 ticks (~every 20*interval seconds) print a status line.
+            if tick % 20 == 0:
+                status_parts = []
+                for entry in response.get("wireless_verse_grip", []):
+                    did = entry.get("device_id", "?")
+                    awake = entry.get("status", {}).get("awake")
+                    batt = entry.get("state", {}).get("battery_level")
+                    status_parts.append(
+                        f"  [{did}] {format_awake(awake)} | {format_battery(batt)}"
+                    )
+                if status_parts:
+                    log(f"Tick {tick} status:")
+                    for s in status_parts:
+                        log(s)
 
-                # The protocol guarantees one response per message we send,
-                # so we read the response to keep the exchange in sync.
-                raw_response = await ws.recv()
-                response = json.loads(raw_response)
-
-                # Every 10 ticks (i.e., every 10 * interval seconds), print
-                # a status update so you can see if things are still healthy.
-                if tick % 10 == 0:
-                    for entry in response.get("wireless_verse_grip", []):
-                        did = entry.get("device_id", "?")
-                        status = entry.get("status", {})
-                        state = entry.get("state", {})
-                        awake = status.get("awake")
-                        battery = state.get("battery_level")
-                        battery_str = f"{int(battery * 100)}%" if battery is not None else "?"
-                        awake_str = "✅ awake" if awake else "😴 sleeping"
-                        log(f"  [{tick}] Device {did}: {awake_str} | Battery: {battery_str}")
-
-                # Wait before the next ping.
-                await asyncio.sleep(interval)
-
-    except ConnectionRefusedError:
-        log("ERROR: Could not connect to the Haply Inverse Service.")
-        log("  → Make sure the Haply Hub is running before starting this script.")
-    except websockets.exceptions.ConnectionClosedError as e:
-        log(f"Connection closed unexpectedly: {e}")
+        # Wait before next probe.
+        await asyncio.sleep(interval)
 
 
-# ── Event listener (optional, runs in parallel) ───────────────────────────────
+# ── Event listener ────────────────────────────────────────────────────────────
+
 
 async def event_listener():
     """
-    Connect to the Events channel (port 10020) and print relevant alerts:
-    - device-sleep   → stylus went to sleep
-    - device-battery-low / device-battery-critical → charge your stylus!
-    - device-connected / device-disconnected
-
-    This runs in parallel with the keepalive loop, so you get live alerts
-    while the keepalive runs in the background.
+    Listen to port 10020 for system events.
+    On device-sleep, set the corresponding asyncio.Event so the keepalive
+    loop can immediately fire a wake burst.
     """
     url = f"ws://{SERVICE_HOST}:{EVENTS_PORT}"
-    log(f"Connecting to Events channel at {url} ...")
-
     try:
         async with websockets.connect(url) as ws:
-            log("Events channel connected. Monitoring for sleep/battery events...\n")
+            log(f"Events channel connected ({url}). Watching for sleep events...")
             async for raw_message in ws:
-                # `async for` loops over every message the server sends us.
                 event = json.loads(raw_message)
                 name = event.get("name", "")
                 level = event.get("level", "info")
                 message = event.get("message", "")
-                device_id = event.get("data", {}).get("device_id", "")
+                data = event.get("data", {})
 
-                # Only print events we care about (sleep and battery).
-                interesting = {
-                    "device-sleep",
+                # Signal the keepalive loop whenever a stylus goes to sleep.
+                if name == "device-sleep":
+                    device_id = data.get("device_id", "")
+                    log(f"😴 SLEEP EVENT [{device_id}] — queuing burst wake")
+                    sleep_events[device_id].set()
+
+                # Print other notable events.
+                elif name in {
                     "device-battery-low",
                     "device-battery-critical",
                     "device-connected",
                     "device-disconnected",
-                }
-                if name in interesting:
-                    icon = {
-                        "device-sleep": "😴",
+                }:
+                    icons = {
                         "device-battery-low": "🔋",
                         "device-battery-critical": "🪫",
                         "device-connected": "🔗",
                         "device-disconnected": "❌",
-                    }.get(name, "ℹ️")
-                    device_str = f" [{device_id}]" if device_id else ""
-                    log(f"{icon} EVENT{device_str} [{level.upper()}] {name}: {message}")
+                    }
+                    device_id = data.get("device_id", "")
+                    icon = icons.get(name, "ℹ️")
+                    device_str = f"[{device_id}] " if device_id else ""
+                    log(f"{icon} {device_str}[{level.upper()}] {name}: {message}")
 
     except ConnectionRefusedError:
         log("Events channel: could not connect. Events monitoring disabled.")
@@ -241,37 +261,114 @@ async def event_listener():
         log("Events channel: connection closed.")
 
 
+# ── HTTP wake attempt (experimental) ─────────────────────────────────────────
+
+
+async def try_http_wake(device_id: str):
+    """
+    Attempt to wake a device via the HTTP REST API.
+
+    The documented API doesn't list a wake endpoint, but you can check the
+    full Swagger UI at http://localhost:10000 to look for one.
+
+    This function tries a few likely patterns. It will silently ignore 404s
+    (endpoint doesn't exist) but log any 200/201 responses.
+
+    To use this, uncomment the call in main() below.
+    """
+    # Python's built-in http.client avoids an extra dependency.
+    import http.client
+    import urllib.error
+
+    candidates = [
+        f"/wireless_verse_grip/{device_id}/wake",
+        f"/wireless_verse_grip/{device_id}/wakeup",
+        f"/devices/{device_id}/wake",
+    ]
+
+    conn = http.client.HTTPConnection(SERVICE_HOST, HTTP_PORT, timeout=2)
+    for path in candidates:
+        try:
+            conn.request(
+                "POST", path, body="{}", headers={"Content-Type": "application/json"}
+            )
+            resp = conn.getresponse()
+            resp.read()  # must consume body
+            if resp.status in (200, 201, 204):
+                log(f"🌅 HTTP wake succeeded: POST {path} → {resp.status}")
+                return
+            elif resp.status != 404:
+                log(f"  HTTP {path} → {resp.status} (unexpected)")
+        except Exception:
+            pass
+    conn.close()
+
+
 # ── Entry point ───────────────────────────────────────────────────────────────
+
 
 async def main(interval: float):
     """
-    Run both the keepalive loop and the event listener at the same time.
-
-    `asyncio.gather` is like saying "start both of these tasks and run them
-    concurrently" — they don't block each other.
+    1. Connect to the simulation WebSocket.
+    2. Parse the initial inventory to discover VerseGrip device IDs.
+    3. Run the keepalive loop and the event listener concurrently.
     """
-    await asyncio.gather(
-        keepalive_loop(interval),
-        event_listener(),
+    url = f"ws://{SERVICE_HOST}:{SIMULATION_PORT}"
+    log(f"Connecting to Haply Inverse Service at {url} ...")
+    log(
+        f"💡 Tip: open http://localhost:{HTTP_PORT} in your browser to explore all REST API endpoints"
     )
+    log("")
+
+    try:
+        async with websockets.connect(url) as ws:
+            log("Connected! Reading initial device inventory...")
+            inventory = json.loads(await ws.recv())
+
+            grips = extract_verse_grip_info(inventory)
+            if not grips:
+                log("⚠️  No Wireless VerseGrip devices found.")
+                log("    Make sure the Haply Hub is running and styluses are paired.")
+                return
+
+            log(f"Found {len(grips)} Wireless VerseGrip(s):")
+            for g in grips:
+                awake_str = format_awake(g["awake"])
+                batt_str = format_battery(g["battery_level"])
+                log(f"  Device {g['device_id']}: {awake_str} | Battery: {batt_str}")
+            log("")
+
+            device_ids = [g["device_id"] for g in grips]
+
+            # Run the keepalive loop and event listener at the same time.
+            # asyncio.gather() starts both "tasks" concurrently — neither
+            # blocks the other.
+            await asyncio.gather(
+                keepalive_loop(device_ids, interval, ws),
+                event_listener(),
+            )
+
+    except ConnectionRefusedError:
+        log("ERROR: Could not connect. Is the Haply Hub running?")
+    except websockets.exceptions.ConnectionClosedError as e:
+        log(f"Connection closed: {e}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Keep Haply Wireless VerseGrip styluses awake via probe_orientation keepalives."
+        description="Keep Haply Wireless VerseGrip styluses awake."
     )
     parser.add_argument(
         "--interval",
         type=float,
-        default=2.0,
-        help="Seconds between keepalive pings (default: 2.0). "
-             "Lower = more responsive wakeup, higher = less CPU/bandwidth.",
+        default=0.25,
+        help="Seconds between keepalive probes (default: 0.25). "
+        "If you see 'session-probe-dropped' warnings, try 0.5 or 1.0.",
     )
     args = parser.parse_args()
 
     print("=" * 60)
-    print("  Haply Wireless VerseGrip Keepalive")
-    print("  Prevents stylus sleep during your Unity session")
+    print("  Haply Wireless VerseGrip Keepalive  (v2 — aggressive)")
     print("=" * 60)
     print()
 
